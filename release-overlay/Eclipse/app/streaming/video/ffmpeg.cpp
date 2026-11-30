@@ -228,8 +228,6 @@ FFmpegVideoDecoder::FFmpegVideoDecoder(bool testOnly)
       m_ConsecutiveFailedDecodes(0),
       m_Pacer(nullptr),
       m_BwTracker(10, 250),
-      m_FramesIn(0),
-      m_FramesOut(0),
       m_LastFrameNumber(0),
       m_StreamFps(0),
       m_VideoFormat(0),
@@ -275,7 +273,10 @@ void FFmpegVideoDecoder::reset()
         m_DecoderThread = nullptr;
     }
 
-    m_FramesIn = m_FramesOut = 0;
+    m_HasSubmittedPacket = false;
+    m_HasOutputFrame = false;
+    m_HasPendingPacket = false;
+    av_packet_unref(m_Pkt);
     m_FrameTimings.clear();
     m_NextPacketId = 0;
     m_NeedsRecoveryIdr = true;
@@ -1955,267 +1956,275 @@ int FFmpegVideoDecoder::decoderThreadProcThunk(void *context)
 
 void FFmpegVideoDecoder::decoderThreadProc()
 {
+    // FFmpeg's receive result, not the number of tracked timestamps, determines
+    // whether the codec can produce output. EAGAIN means more input is needed.
     while (!SDL_AtomicGet(&m_DecoderThreadShouldQuit)) {
-        if (m_FrameTimings.empty()) {
-            VIDEO_FRAME_HANDLE handle;
-            PDECODE_UNIT du;
-
-            // Waiting for input. All output frames have been received.
-            // Block until we receive a new frame from the host.
-            if (!LiWaitForNextVideoFrame(&handle, &du)) {
-                // This might be a signal from the main thread to exit
-                continue;
-            }
-
-            LiCompleteVideoFrame(handle, submitDecodeUnit(du));
+        AVFrame* frame = av_frame_alloc();
+        if (!frame) {
+            SDL_Delay(2);
+            continue;
         }
+        const int err = m_NeedsRecoveryIdr ? AVERROR(EAGAIN) : avcodec_receive_frame(m_VideoDecoderCtx, frame);
+        if (err == 0) {
+            // Attach HDR metadata to the frame if it's not already present. We will defer to
+            // any metadata contained in the bitstream itself since that is guaranteed to be
+            // correctly synchronized to each frame, unlike our async HDR metadata message.
+            SS_HDR_METADATA hdrMetadata;
+            if (LiGetHdrMetadata(&hdrMetadata)) {
+                if (av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) == nullptr) {
+                    auto mdm = av_mastering_display_metadata_create_side_data(frame);
 
-        if (!m_FrameTimings.empty()) {
+                    mdm->display_primaries[0][0] = av_make_q(hdrMetadata.displayPrimaries[0].x, 50000);
+                    mdm->display_primaries[0][1] = av_make_q(hdrMetadata.displayPrimaries[0].y, 50000);
+                    mdm->display_primaries[1][0] = av_make_q(hdrMetadata.displayPrimaries[1].x, 50000);
+                    mdm->display_primaries[1][1] = av_make_q(hdrMetadata.displayPrimaries[1].y, 50000);
+                    mdm->display_primaries[2][0] = av_make_q(hdrMetadata.displayPrimaries[2].x, 50000);
+                    mdm->display_primaries[2][1] = av_make_q(hdrMetadata.displayPrimaries[2].y, 50000);
 
-            // We have output frames to receive. Let's poll until we get one,
-            // and submit new input data if/when we get it.
-            AVFrame* frame = av_frame_alloc();
-            if (!frame) {
-                // Failed to allocate a frame but we did submit,
-                // so we can return DR_OK
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Failed to allocate frame");
-                continue;
+                    mdm->white_point[0] = av_make_q(hdrMetadata.whitePoint.x, 50000);
+                    mdm->white_point[1] = av_make_q(hdrMetadata.whitePoint.y, 50000);
+
+                    mdm->min_luminance = av_make_q(hdrMetadata.minDisplayLuminance, 10000);
+                    mdm->max_luminance = av_make_q(hdrMetadata.maxDisplayLuminance, 1);
+
+                    mdm->has_luminance = hdrMetadata.maxDisplayLuminance != 0 ? 1 : 0;
+                    mdm->has_primaries = hdrMetadata.displayPrimaries[0].x != 0 ? 1 : 0;
+                }
+
+                if ((hdrMetadata.maxContentLightLevel != 0 || hdrMetadata.maxFrameAverageLightLevel != 0) &&
+                        av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL) == nullptr) {
+                    auto clm = av_content_light_metadata_create_side_data(frame);
+
+                    clm->MaxCLL = hdrMetadata.maxContentLightLevel;
+                    clm->MaxFALL = hdrMetadata.maxFrameAverageLightLevel;
+                }
             }
 
-            int err;
-            do {
-                err = avcodec_receive_frame(m_VideoDecoderCtx, frame);
-                if (err == 0) {
-                    m_FramesOut++;
+            // Some encoders (like RDNA3's AV1 encoder) include excess padding and expect us
+            // to crop it off. If we find our received frame looks close to our requested
+            // size (where "close" is arbitrarily defined as "within 64 pixels") then just
+            // crop the video to our requested size instead.
+            if (frame->width != m_OriginalVideoWidth || frame->height != m_OriginalVideoHeight) {
+                int cropWidth = frame->width - m_OriginalVideoWidth;
+                int cropHeight = frame->height - m_OriginalVideoHeight;
 
-                    // Attach HDR metadata to the frame if it's not already present. We will defer to
-                    // any metadata contained in the bitstream itself since that is guaranteed to be
-                    // correctly synchronized to each frame, unlike our async HDR metadata message.
-                    SS_HDR_METADATA hdrMetadata;
-                    if (LiGetHdrMetadata(&hdrMetadata)) {
-                        if (av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) == nullptr) {
-                            auto mdm = av_mastering_display_metadata_create_side_data(frame);
-
-                            mdm->display_primaries[0][0] = av_make_q(hdrMetadata.displayPrimaries[0].x, 50000);
-                            mdm->display_primaries[0][1] = av_make_q(hdrMetadata.displayPrimaries[0].y, 50000);
-                            mdm->display_primaries[1][0] = av_make_q(hdrMetadata.displayPrimaries[1].x, 50000);
-                            mdm->display_primaries[1][1] = av_make_q(hdrMetadata.displayPrimaries[1].y, 50000);
-                            mdm->display_primaries[2][0] = av_make_q(hdrMetadata.displayPrimaries[2].x, 50000);
-                            mdm->display_primaries[2][1] = av_make_q(hdrMetadata.displayPrimaries[2].y, 50000);
-
-                            mdm->white_point[0] = av_make_q(hdrMetadata.whitePoint.x, 50000);
-                            mdm->white_point[1] = av_make_q(hdrMetadata.whitePoint.y, 50000);
-
-                            mdm->min_luminance = av_make_q(hdrMetadata.minDisplayLuminance, 10000);
-                            mdm->max_luminance = av_make_q(hdrMetadata.maxDisplayLuminance, 1);
-
-                            mdm->has_luminance = hdrMetadata.maxDisplayLuminance != 0 ? 1 : 0;
-                            mdm->has_primaries = hdrMetadata.displayPrimaries[0].x != 0 ? 1 : 0;
-                        }
-
-                        if ((hdrMetadata.maxContentLightLevel != 0 || hdrMetadata.maxFrameAverageLightLevel != 0) &&
-                                av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL) == nullptr) {
-                            auto clm = av_content_light_metadata_create_side_data(frame);
-
-                            clm->MaxCLL = hdrMetadata.maxContentLightLevel;
-                            clm->MaxFALL = hdrMetadata.maxFrameAverageLightLevel;
-                        }
+                if (cropWidth >= 0 && cropWidth < 64 && cropHeight >= 0 && cropHeight < 64) {
+                    if (!m_HasOutputFrame) {
+                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                    "Cropping incoming frames from (%d, %d) to (%d, %d)",
+                                    frame->width,
+                                    frame->height,
+                                    m_OriginalVideoWidth,
+                                    m_OriginalVideoHeight);
                     }
 
-                    // Some encoders (like RDNA3's AV1 encoder) include excess padding and expect us
-                    // to crop it off. If we find our received frame looks close to our requested
-                    // size (where "close" is arbitrarily defined as "within 64 pixels") then just
-                    // crop the video to our requested size instead.
-                    if (frame->width != m_OriginalVideoWidth || frame->height != m_OriginalVideoHeight) {
-                        int cropWidth = frame->width - m_OriginalVideoWidth;
-                        int cropHeight = frame->height - m_OriginalVideoHeight;
-
-                        if (cropWidth >= 0 && cropWidth < 64 && cropHeight >= 0 && cropHeight < 64) {
-                            if (m_FramesOut == 1) {
-                                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                                            "Cropping incoming frames from (%d, %d) to (%d, %d)",
-                                            frame->width,
-                                            frame->height,
-                                            m_OriginalVideoWidth,
-                                            m_OriginalVideoHeight);
-                            }
-
-                            // We assume that all padding is added to the right and bottom.
-                            // This is true for the known affected encoders.
-                            frame->crop_right = cropWidth;
-                            frame->crop_bottom = cropHeight;
-                            av_frame_apply_cropping(frame, 0);
-                        }
-                    }
-
-                    // Some decoders don't propagate color metadata from the bitstream,
-                    // so we will try to guess it here if it was unset.
-                    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
-                        switch (getDecoderColorRange()) {
-                        case COLOR_RANGE_LIMITED:
-                            frame->color_range = AVCOL_RANGE_MPEG;
-                            break;
-                        case COLOR_RANGE_FULL:
-                            frame->color_range = AVCOL_RANGE_JPEG;
-                            break;
-                        }
-                    }
-                    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
-                        switch (getDecoderColorspace()) {
-                        case COLORSPACE_REC_601:
-                            frame->colorspace = AVCOL_SPC_SMPTE170M;
-                            break;
-                        case COLORSPACE_REC_709:
-                            frame->colorspace = AVCOL_SPC_BT709;
-                            break;
-                        case COLORSPACE_REC_2020:
-                            frame->colorspace = AVCOL_SPC_BT2020_NCL;
-                            break;
-                        }
-
-                        // HDR forces BT.2020 regardless of decoder preference
-                        if (LiGetCurrentHostDisplayHdrMode()) {
-                            frame->colorspace = AVCOL_SPC_BT2020_NCL;
-                        }
-                    }
-                    if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED) {
-                        switch (frame->colorspace) {
-                        case AVCOL_SPC_BT709:
-                            frame->color_primaries = AVCOL_PRI_BT709;
-                            break;
-                        case AVCOL_SPC_SMPTE170M:
-                            frame->color_primaries = AVCOL_PRI_SMPTE170M;
-                            break;
-                        case AVCOL_SPC_BT2020_NCL:
-                        case AVCOL_SPC_BT2020_CL:
-                            frame->color_primaries = AVCOL_PRI_BT2020;
-                            break;
-                        default:
-                            break;
-                        }
-                    }
-                    if (frame->color_trc == AVCOL_TRC_UNSPECIFIED) {
-                        switch (frame->colorspace) {
-                        case AVCOL_SPC_BT709:
-                            frame->color_trc = AVCOL_TRC_BT709;
-                            break;
-                        case AVCOL_SPC_SMPTE170M:
-                            frame->color_trc = AVCOL_TRC_SMPTE170M;
-                            break;
-                        case AVCOL_SPC_BT2020_NCL:
-                        case AVCOL_SPC_BT2020_CL:
-                            frame->color_trc = AVCOL_TRC_BT2020_10;
-                            break;
-                        default:
-                            break;
-                        }
-
-                        // HDR forces SMPTE 2084 PQ regardless of decoder preference
-                        if (LiGetCurrentHostDisplayHdrMode()) {
-                            frame->color_trc = AVCOL_TRC_SMPTE2084;
-                        }
-                    }
-
-                    // Reset failed decodes count if we reached this far
-                    m_ConsecutiveFailedDecodes = 0;
-
-                    // Restore default log level after a successful decode
-                    av_log_set_level(AV_LOG_INFO);
-
-                    // Capture a frame timestamp to measuring pacing delay
-                    frame->pkt_dts = LiGetMicroseconds();
-
-                    // Resolve metadata by identity, never by output order.
-                    // COPY_OPAQUE is preferred; exact packet PTS is a compatibility fallback.
-                    int64_t packetId = frame->pts;
-#ifdef AV_CODEC_FLAG_COPY_OPAQUE
-                    if (frame->opaque_ref && frame->opaque_ref->size == sizeof(int64_t)) {
-                        SDL_memcpy(&packetId, frame->opaque_ref->data, sizeof(packetId));
-                    }
-#endif
-                    const auto timing = m_FrameTimings.find(packetId);
-                    if (timing != m_FrameTimings.end()) {
-                        const auto metadata = timing->second;
-                        m_FrameTimings.erase(timing);
-                        const uint64_t nowUs = LiGetMicroseconds();
-                        if (nowUs >= metadata.submitUs && metadata.submitUs >= metadata.enqueueUs) {
-                            m_ActiveWndVideoStats.totalDecodeTimeUs += nowUs - metadata.submitUs;
-                            m_ActiveWndVideoStats.decodeValidSamples++;
-                            m_ActiveWndVideoStats.totalDecodeQueueTimeUs += metadata.submitUs - metadata.enqueueUs;
-                            m_ActiveWndVideoStats.decodeQueueValidSamples++;
-                        }
-                        else {
-                            m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
-                        }
-                        frame->pts = metadata.rtpTimestamp;
-                    }
-                    else {
-                        m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
-                        frame->pts = AV_NOPTS_VALUE;
-                    }
-
-                    m_ActiveWndVideoStats.decodedFrames++;
-
-                    // Queue the frame for rendering (or render now if pacer is disabled)
-                    m_Pacer->submitFrame(frame);
+                    // We assume that all padding is added to the right and bottom.
+                    // This is true for the known affected encoders.
+                    frame->crop_right = cropWidth;
+                    frame->crop_bottom = cropHeight;
+                    av_frame_apply_cropping(frame, 0);
                 }
-                else if (err == AVERROR(EAGAIN)) {
-                    VIDEO_FRAME_HANDLE handle;
-                    PDECODE_UNIT du;
+            }
 
-                    // No output data, so let's try to submit more input data,
-                    // while we're waiting for this to frame to come back.
-                    if (LiPollNextVideoFrame(&handle, &du)) {
-                        // FIXME: Handle EAGAIN on avcodec_send_packet() properly?
-                        LiCompleteVideoFrame(handle, submitDecodeUnit(du));
-                    }
-                    else {
-                        // No output data or input data. Let's wait a little bit.
-                        SDL_Delay(2);
-                    }
+            // Some decoders don't propagate color metadata from the bitstream,
+            // so we will try to guess it here if it was unset.
+            if (frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
+                switch (getDecoderColorRange()) {
+                case COLOR_RANGE_LIMITED:
+                    frame->color_range = AVCOL_RANGE_MPEG;
+                    break;
+                case COLOR_RANGE_FULL:
+                    frame->color_range = AVCOL_RANGE_JPEG;
+                    break;
+                }
+            }
+            if (frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
+                switch (getDecoderColorspace()) {
+                case COLORSPACE_REC_601:
+                    frame->colorspace = AVCOL_SPC_SMPTE170M;
+                    break;
+                case COLORSPACE_REC_709:
+                    frame->colorspace = AVCOL_SPC_BT709;
+                    break;
+                case COLORSPACE_REC_2020:
+                    frame->colorspace = AVCOL_SPC_BT2020_NCL;
+                    break;
+                }
+
+                // HDR forces BT.2020 regardless of decoder preference
+                if (LiGetCurrentHostDisplayHdrMode()) {
+                    frame->colorspace = AVCOL_SPC_BT2020_NCL;
+                }
+            }
+            if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED) {
+                switch (frame->colorspace) {
+                case AVCOL_SPC_BT709:
+                    frame->color_primaries = AVCOL_PRI_BT709;
+                    break;
+                case AVCOL_SPC_SMPTE170M:
+                    frame->color_primaries = AVCOL_PRI_SMPTE170M;
+                    break;
+                case AVCOL_SPC_BT2020_NCL:
+                case AVCOL_SPC_BT2020_CL:
+                    frame->color_primaries = AVCOL_PRI_BT2020;
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (frame->color_trc == AVCOL_TRC_UNSPECIFIED) {
+                switch (frame->colorspace) {
+                case AVCOL_SPC_BT709:
+                    frame->color_trc = AVCOL_TRC_BT709;
+                    break;
+                case AVCOL_SPC_SMPTE170M:
+                    frame->color_trc = AVCOL_TRC_SMPTE170M;
+                    break;
+                case AVCOL_SPC_BT2020_NCL:
+                case AVCOL_SPC_BT2020_CL:
+                    frame->color_trc = AVCOL_TRC_BT2020_10;
+                    break;
+                default:
+                    break;
+                }
+
+                // HDR forces SMPTE 2084 PQ regardless of decoder preference
+                if (LiGetCurrentHostDisplayHdrMode()) {
+                    frame->color_trc = AVCOL_TRC_SMPTE2084;
+                }
+            }
+
+            // Reset failed decodes count if we reached this far
+            m_ConsecutiveFailedDecodes = 0;
+
+            // Restore default log level after a successful decode
+            av_log_set_level(AV_LOG_INFO);
+
+            // Capture a frame timestamp to measuring pacing delay
+            frame->pkt_dts = LiGetMicroseconds();
+
+            // Resolve metadata by identity, never by output order.
+            // COPY_OPAQUE is preferred; exact packet PTS is a compatibility fallback.
+            int64_t packetId = frame->pts;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+            if (frame->opaque_ref && frame->opaque_ref->size == sizeof(int64_t)) {
+                SDL_memcpy(&packetId, frame->opaque_ref->data, sizeof(packetId));
+            }
+#endif
+            const auto timing = m_FrameTimings.find(packetId);
+            if (timing != m_FrameTimings.end()) {
+                const auto metadata = timing->second;
+                m_FrameTimings.erase(timing);
+                const uint64_t nowUs = LiGetMicroseconds();
+                if (nowUs >= metadata.submitUs && metadata.submitUs >= metadata.enqueueUs) {
+                    m_ActiveWndVideoStats.totalDecodeTimeUs += nowUs - metadata.submitUs;
+                    m_ActiveWndVideoStats.decodeValidSamples++;
+                    m_ActiveWndVideoStats.totalDecodeQueueTimeUs += metadata.submitUs - metadata.enqueueUs;
+                    m_ActiveWndVideoStats.decodeQueueValidSamples++;
                 }
                 else {
-                    char errorstring[512];
-
-                    m_FrameTimings.clear();
-                    m_NeedsRecoveryIdr = true;
-
-                    av_strerror(err, errorstring, sizeof(errorstring));
-                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                                "avcodec_receive_frame() failed: %s",
-                                errorstring);
-
-                    if (++m_ConsecutiveFailedDecodes == FAILED_DECODES_RESET_THRESHOLD) {
-                        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                                     "Resetting decoder due to consistent failure");
-
-                        SDL_Event event;
-                        event.type = SDL_RENDER_DEVICE_RESET;
-                        SDL_PushEvent(&event);
-
-                        // Don't consume any additional data
-                        SDL_AtomicSet(&m_DecoderThreadShouldQuit, 1);
-                    }
-
-                    // Just in case the error resulted in the loss of the frame,
-                    // request an IDR frame to reset our decoder state.
-                    LiRequestIdrFrame();
+                    m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
                 }
-            } while (err == AVERROR(EAGAIN) && !SDL_AtomicGet(&m_DecoderThreadShouldQuit));
-
-            if (err != 0) {
-                // Free the frame if we failed to submit it
-                av_frame_free(&frame);
+                frame->pts = metadata.rtpTimestamp;
             }
+            else {
+                m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
+                frame->pts = AV_NOPTS_VALUE;
+            }
+
+            m_HasOutputFrame = true;
+            m_ActiveWndVideoStats.decodedFrames++;
+
+            // Queue the frame for rendering (or render now if pacer is disabled)
+            m_Pacer->submitFrame(frame);
+            // Continue receiving even if no metadata entries remain.
+            continue;
+        }
+        av_frame_free(&frame);
+        if (err != AVERROR(EAGAIN)) {
+            recoverDecoder();
+        }
+        if (SDL_AtomicGet(&m_DecoderThreadShouldQuit)) {
+            break;
+        }
+        if (m_HasPendingPacket) {
+            // The packet owns its payload and metadata until accepted.
+            if (retryPendingPacket() == AVERROR(EAGAIN)) {
+                // A nonconforming backend must not hot-spin.
+                SDL_Delay(2);
+            }
+            continue;
+        }
+        VIDEO_FRAME_HANDLE handle;
+        PDECODE_UNIT du;
+        // Recovery waits for a new IDR instead of polling the damaged codec.
+        if (LiWaitForNextVideoFrame(&handle, &du)) {
+            LiCompleteVideoFrame(handle, submitDecodeUnit(du));
         }
     }
+
+    // No presentation during teardown. Release pending input and drain a
+    // bounded number of outputs before reset destroys the codec context.
+    av_packet_unref(m_Pkt);
+    m_HasPendingPacket = false;
+    AVFrame* frame = av_frame_alloc();
+    if (frame) {
+        bool sentEof = false;
+        for (unsigned i = 0; i < 128; ++i) {
+            if (!sentEof) {
+                const int send = avcodec_send_packet(m_VideoDecoderCtx, nullptr);
+                if (send == AVERROR_EOF) break;
+                if (send == 0) sentEof = true;
+                else if (send != AVERROR(EAGAIN)) break;
+            }
+            const int received = avcodec_receive_frame(m_VideoDecoderCtx, frame);
+            if (received == AVERROR_EOF) break;
+            if (received == 0) av_frame_unref(frame);
+            else if (received != AVERROR(EAGAIN)) break;
+        }
+        av_frame_free(&frame);
+    }
+}
+
+void FFmpegVideoDecoder::recoverDecoder()
+{
+    av_packet_unref(m_Pkt);
+    m_HasPendingPacket = false;
+    m_FrameTimings.clear();
+    m_NeedsRecoveryIdr = true;
+    LiRequestIdrFrame();
+    if (++m_ConsecutiveFailedDecodes >= FAILED_DECODES_RESET_THRESHOLD) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Resetting decoder due to consistent failure");
+        SDL_Event event;
+        event.type = SDL_RENDER_DEVICE_RESET;
+        SDL_PushEvent(&event);
+        SDL_AtomicSet(&m_DecoderThreadShouldQuit, 1);
+    }
+}
+
+int FFmpegVideoDecoder::retryPendingPacket()
+{
+    const int err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
+    if (err == AVERROR(EAGAIN)) return err;
+    if (err == 0) {
+        if (m_FrameTimings.size() >= kMaxInFlightFrames) {
+            m_FrameTimings.erase(m_FrameTimings.begin());
+        }
+        m_FrameTimings.emplace(m_Pkt->pts, m_PendingTiming);
+        m_HasSubmittedPacket = true;
+        m_HasPendingPacket = false;
+        av_packet_unref(m_Pkt);
+    }
+    else {
+        recoverDecoder();
+    }
+    return err;
 }
 
 int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 {
     PLENTRY entry = du->bufferList;
-    int err;
+    SDL_assert(!m_HasPendingPacket);
 
     SDL_assert(m_CurrentTestMode != TestMode::TestFrameOnly);
 
@@ -2225,7 +2234,7 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     }
 
     if (m_NeedsRecoveryIdr) {
-        if (m_FramesIn != 0) {
+        if (m_HasSubmittedPacket) {
             avcodec_flush_buffers(m_VideoDecoderCtx);
         }
         m_FrameTimings.clear();
@@ -2305,8 +2314,12 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         entry = entry->next;
     }
 
-    m_Pkt->data = reinterpret_cast<uint8_t*>(m_DecodeBuffer.data());
-    m_Pkt->size = offset;
+    av_packet_unref(m_Pkt);
+    if (av_new_packet(m_Pkt, offset) < 0) {
+        recoverDecoder();
+        return DR_NEED_IDR;
+    }
+    SDL_memcpy(m_Pkt->data, m_DecodeBuffer.constData(), offset);
 
     if (du->frameType == FRAME_TYPE_IDR) {
         m_Pkt->flags = AV_PKT_FLAG_KEY;
@@ -2319,7 +2332,7 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         m_ActiveWndVideoStats.totalReassemblyTimeUs += du->enqueueTimeUs - du->receiveTimeUs;
     }
     const int64_t packetId = ++m_NextPacketId;
-    const FrameTiming timing {du->enqueueTimeUs, LiGetMicroseconds(), du->rtpTimestamp};
+    m_PendingTiming = FrameTiming {du->enqueueTimeUs, LiGetMicroseconds(), du->rtpTimestamp};
     m_Pkt->pts = packetId;
     m_Pkt->dts = AV_NOPTS_VALUE;
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
@@ -2330,45 +2343,11 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     }
 #endif
 
-    err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
-#ifdef AV_CODEC_FLAG_COPY_OPAQUE
-    av_buffer_unref(&m_Pkt->opaque_ref);
-#endif
-    if (err < 0) {
-        m_FrameTimings.clear();
-        m_NeedsRecoveryIdr = true;
-        char errorstring[512];
-        av_strerror(err, errorstring, sizeof(errorstring));
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                    "avcodec_send_packet() failed: %s (frame %d)",
-                    errorstring,
-                    du->frameNumber);
-
-        // If we've failed a bunch of decodes in a row, the decoder/renderer is
-        // clearly unhealthy, so let's generate a synthetic reset event to trigger
-        // the event loop to destroy and recreate the decoder.
-        if (++m_ConsecutiveFailedDecodes == FAILED_DECODES_RESET_THRESHOLD) {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "Resetting decoder due to consistent failure");
-
-            SDL_Event event;
-            event.type = SDL_RENDER_DEVICE_RESET;
-            SDL_PushEvent(&event);
-
-            // Don't consume any additional data
-            SDL_AtomicSet(&m_DecoderThreadShouldQuit, 1);
-        }
-
-        return DR_NEED_IDR;
-    }
-
-    if (m_FrameTimings.size() >= kMaxInFlightFrames) {
-        m_FrameTimings.erase(m_FrameTimings.begin());
-    }
-    m_FrameTimings.emplace(packetId, timing);
-
-    m_FramesIn++;
-    return DR_OK;
+    m_HasPendingPacket = true;
+    const int err = retryPendingPacket();
+    // The packet owns a copy of the payload, so Limelight may release its DU
+    // even when FFmpeg requires a subsequent retry.
+    return err == 0 || err == AVERROR(EAGAIN) ? DR_OK : DR_NEED_IDR;
 }
 
 void FFmpegVideoDecoder::renderFrameOnMainThread()

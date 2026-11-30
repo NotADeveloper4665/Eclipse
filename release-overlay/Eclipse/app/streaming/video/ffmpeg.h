@@ -121,8 +121,8 @@ private:
     VIDEO_STATS m_GlobalVideoStats;
     std::set<IFFmpegRenderer::RendererType> m_FailedRenderers;
 
-    int m_FramesIn;
-    int m_FramesOut;
+    bool m_HasSubmittedPacket = false;
+    bool m_HasOutputFrame = false;
 
     int m_LastFrameNumber;
     int m_StreamFps;
@@ -147,6 +147,10 @@ private:
     std::map<int64_t, FrameTiming> m_FrameTimings;
     int64_t m_NextPacketId = 0;
     bool m_NeedsRecoveryIdr = true;
+    bool m_HasPendingPacket = false;
+    FrameTiming m_PendingTiming {};
+    int retryPendingPacket();
+    void recoverDecoder();
 
     static const uint8_t k_H264TestFrame[];
     static const uint8_t k_HEVCMainTestFrame[];
