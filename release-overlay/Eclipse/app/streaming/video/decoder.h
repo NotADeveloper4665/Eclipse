@@ -20,7 +20,11 @@ typedef struct _VIDEO_STATS {
     uint32_t totalHostProcessingLatency;       // low-res from RTP
     uint32_t framesWithHostProcessingLatency;  // low-res from RTP
     uint64_t totalReassemblyTimeUs;            // high-res (1us)
-    uint64_t totalDecodeTimeUs;                // high-res (1us)
+    uint64_t totalDecodeTimeUs;                // submission-to-output (1us)
+    uint64_t totalDecodeQueueTimeUs;
+    uint64_t decodeValidSamples;
+    uint64_t decodeQueueValidSamples;
+    uint64_t decodeInvalidOrMissingSamples;
     uint64_t totalPacerTimeUs;                 // high-res (1us)
     uint64_t totalRenderTimeUs;                // high-res (1us)
     uint32_t lastRtt;                          // low-res from enet (1ms)

@@ -276,7 +276,9 @@ void FFmpegVideoDecoder::reset()
     }
 
     m_FramesIn = m_FramesOut = 0;
-    m_FrameInfoQueue.clear();
+    m_FrameTimings.clear();
+    m_NextPacketId = 0;
+    m_NeedsRecoveryIdr = true;
 
     delete m_Pacer;
     m_Pacer = nullptr;
@@ -603,6 +605,9 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
     SDL_assert(m_VideoDecoderCtx->opaque == nullptr);
     m_VideoDecoderCtx->opaque = this;
 
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    m_VideoDecoderCtx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#endif
     int err = avcodec_open2(m_VideoDecoderCtx, decoder, &options);
     av_dict_free(&options);
     if (err < 0) {
@@ -786,6 +791,10 @@ void FFmpegVideoDecoder::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
     dst.pacerDroppedFrames += src.pacerDroppedFrames;
     dst.totalReassemblyTimeUs += src.totalReassemblyTimeUs;
     dst.totalDecodeTimeUs += src.totalDecodeTimeUs;
+    dst.totalDecodeQueueTimeUs += src.totalDecodeQueueTimeUs;
+    dst.decodeValidSamples += src.decodeValidSamples;
+    dst.decodeQueueValidSamples += src.decodeQueueValidSamples;
+    dst.decodeInvalidOrMissingSamples += src.decodeInvalidOrMissingSamples;
     dst.totalPacerTimeUs += src.totalPacerTimeUs;
     dst.totalRenderTimeUs += src.totalRenderTimeUs;
 
@@ -1013,7 +1022,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
                        (float)stats.networkDroppedFrames / stats.totalFrames * 100,
                        (float)stats.pacerDroppedFrames / stats.decodedFrames * 100,
                        rttString,
-                       (double)(stats.totalDecodeTimeUs / 1000.0) / stats.decodedFrames,
+                       stats.decodeValidSamples ? (double)stats.totalDecodeTimeUs / 1000.0 / stats.decodeValidSamples : 0.0,
                        (double)(stats.totalPacerTimeUs / 1000.0) / stats.renderedFrames,
                        (double)(stats.totalRenderTimeUs / 1000.0) / stats.renderedFrames);
         if (ret < 0 || ret >= length - offset) {
@@ -1059,7 +1068,7 @@ void FFmpegVideoDecoder::stringifyVideoStatsCompact(VIDEO_STATS& stats, char* ou
 
     const int width = m_VideoDecoderCtx ? m_VideoDecoderCtx->width : m_OriginalVideoWidth;
     const int height = m_VideoDecoderCtx ? m_VideoDecoderCtx->height : m_OriginalVideoHeight;
-    const double decodeMs = stats.decodedFrames ? (double)stats.totalDecodeTimeUs / 1000.0 / stats.decodedFrames : 0.0;
+    const double decodeMs = stats.decodeValidSamples ? (double)stats.totalDecodeTimeUs / 1000.0 / stats.decodeValidSamples : 0.0;
     const double renderMs = stats.renderedFrames ? (double)stats.totalRenderTimeUs / 1000.0 / stats.renderedFrames : 0.0;
     const double hostMs = stats.framesWithHostProcessingLatency ? (double)stats.totalHostProcessingLatency / 10.0 / stats.framesWithHostProcessingLatency : 0.0;
     const double lossPct = stats.totalFrames ? (double)stats.networkDroppedFrames * 100.0 / stats.totalFrames : 0.0;
@@ -1947,7 +1956,7 @@ int FFmpegVideoDecoder::decoderThreadProcThunk(void *context)
 void FFmpegVideoDecoder::decoderThreadProc()
 {
     while (!SDL_AtomicGet(&m_DecoderThreadShouldQuit)) {
-        if (m_FramesIn == m_FramesOut) {
+        if (m_FrameTimings.empty()) {
             VIDEO_FRAME_HANDLE handle;
             PDECODE_UNIT du;
 
@@ -1961,8 +1970,7 @@ void FFmpegVideoDecoder::decoderThreadProc()
             LiCompleteVideoFrame(handle, submitDecodeUnit(du));
         }
 
-        if (m_FramesIn != m_FramesOut) {
-            SDL_assert(m_FramesIn > m_FramesOut);
+        if (!m_FrameTimings.empty()) {
 
             // We have output frames to receive. Let's poll until we get one,
             // and submit new input data if/when we get it.
@@ -1979,7 +1987,6 @@ void FFmpegVideoDecoder::decoderThreadProc()
             do {
                 err = avcodec_receive_frame(m_VideoDecoderCtx, frame);
                 if (err == 0) {
-                    SDL_assert(m_FrameInfoQueue.size() == m_FramesIn - m_FramesOut);
                     m_FramesOut++;
 
                     // Attach HDR metadata to the frame if it's not already present. We will defer to
@@ -2119,17 +2126,33 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     // Capture a frame timestamp to measuring pacing delay
                     frame->pkt_dts = LiGetMicroseconds();
 
-                    if (!m_FrameInfoQueue.isEmpty()) {
-                        // Data buffers in the DU are not valid here!
-                        DECODE_UNIT du = m_FrameInfoQueue.dequeue();
-
-                        // Count time in avcodec_send_packet() and avcodec_receive_frame()
-                        // as time spent decoding. Also count time spent in the decode unit
-                        // queue because that's directly caused by decoder latency.
-                        m_ActiveWndVideoStats.totalDecodeTimeUs += (LiGetMicroseconds() - du.enqueueTimeUs);
-
-                        // Store the presentation time (90 kHz timebase)
-                        frame->pts = (int64_t)du.rtpTimestamp;
+                    // Resolve metadata by identity, never by output order.
+                    // COPY_OPAQUE is preferred; exact packet PTS is a compatibility fallback.
+                    int64_t packetId = frame->pts;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+                    if (frame->opaque_ref && frame->opaque_ref->size == sizeof(int64_t)) {
+                        SDL_memcpy(&packetId, frame->opaque_ref->data, sizeof(packetId));
+                    }
+#endif
+                    const auto timing = m_FrameTimings.find(packetId);
+                    if (timing != m_FrameTimings.end()) {
+                        const auto metadata = timing->second;
+                        m_FrameTimings.erase(timing);
+                        const uint64_t nowUs = LiGetMicroseconds();
+                        if (nowUs >= metadata.submitUs && metadata.submitUs >= metadata.enqueueUs) {
+                            m_ActiveWndVideoStats.totalDecodeTimeUs += nowUs - metadata.submitUs;
+                            m_ActiveWndVideoStats.decodeValidSamples++;
+                            m_ActiveWndVideoStats.totalDecodeQueueTimeUs += metadata.submitUs - metadata.enqueueUs;
+                            m_ActiveWndVideoStats.decodeQueueValidSamples++;
+                        }
+                        else {
+                            m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
+                        }
+                        frame->pts = metadata.rtpTimestamp;
+                    }
+                    else {
+                        m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
+                        frame->pts = AV_NOPTS_VALUE;
                     }
 
                     m_ActiveWndVideoStats.decodedFrames++;
@@ -2155,13 +2178,13 @@ void FFmpegVideoDecoder::decoderThreadProc()
                 else {
                     char errorstring[512];
 
-                    // FIXME: Should we pop an entry off m_FrameInfoQueue here?
+                    m_FrameTimings.clear();
+                    m_NeedsRecoveryIdr = true;
 
                     av_strerror(err, errorstring, sizeof(errorstring));
                     SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                                "avcodec_receive_frame() failed: %s (frame %d)",
-                                errorstring,
-                                !m_FrameInfoQueue.isEmpty() ? m_FrameInfoQueue.head().frameNumber : -1);
+                                "avcodec_receive_frame() failed: %s",
+                                errorstring);
 
                     if (++m_ConsecutiveFailedDecodes == FAILED_DECODES_RESET_THRESHOLD) {
                         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -2197,8 +2220,16 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
     SDL_assert(m_CurrentTestMode != TestMode::TestFrameOnly);
 
     // If this is the first frame, reject anything that's not an IDR frame
-    if (m_FramesIn == 0 && du->frameType != FRAME_TYPE_IDR) {
+    if (m_NeedsRecoveryIdr && du->frameType != FRAME_TYPE_IDR) {
         return DR_NEED_IDR;
+    }
+
+    if (m_NeedsRecoveryIdr) {
+        if (m_FramesIn != 0) {
+            avcodec_flush_buffers(m_VideoDecoderCtx);
+        }
+        m_FrameTimings.clear();
+        m_NeedsRecoveryIdr = false;
     }
 
     // Preserve the original encoded access unit before decoder-specific SPS
@@ -2284,10 +2315,28 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         m_Pkt->flags = 0;
     }
 
-    m_ActiveWndVideoStats.totalReassemblyTimeUs += (du->enqueueTimeUs - du->receiveTimeUs);
+    if (du->enqueueTimeUs >= du->receiveTimeUs) {
+        m_ActiveWndVideoStats.totalReassemblyTimeUs += du->enqueueTimeUs - du->receiveTimeUs;
+    }
+    const int64_t packetId = ++m_NextPacketId;
+    const FrameTiming timing {du->enqueueTimeUs, LiGetMicroseconds(), du->rtpTimestamp};
+    m_Pkt->pts = packetId;
+    m_Pkt->dts = AV_NOPTS_VALUE;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    av_buffer_unref(&m_Pkt->opaque_ref);
+    m_Pkt->opaque_ref = av_buffer_alloc(sizeof(packetId));
+    if (m_Pkt->opaque_ref) {
+        SDL_memcpy(m_Pkt->opaque_ref->data, &packetId, sizeof(packetId));
+    }
+#endif
 
     err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    av_buffer_unref(&m_Pkt->opaque_ref);
+#endif
     if (err < 0) {
+        m_FrameTimings.clear();
+        m_NeedsRecoveryIdr = true;
         char errorstring[512];
         av_strerror(err, errorstring, sizeof(errorstring));
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
@@ -2313,7 +2362,10 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         return DR_NEED_IDR;
     }
 
-    m_FrameInfoQueue.enqueue(*du);
+    if (m_FrameTimings.size() >= kMaxInFlightFrames) {
+        m_FrameTimings.erase(m_FrameTimings.begin());
+    }
+    m_FrameTimings.emplace(packetId, timing);
 
     m_FramesIn++;
     return DR_OK;

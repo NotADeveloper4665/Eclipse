@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <QQueue>
+#include <map>
 #include <set>
 
 #include "../bandwidth.h"
@@ -135,8 +136,17 @@ private:
     SDL_Thread* m_DecoderThread;
     SDL_atomic_t m_DecoderThreadShouldQuit;
 
-    // Data buffers in the queued DU are not valid
-    QQueue<DECODE_UNIT> m_FrameInfoQueue;
+    struct FrameTiming {
+        uint64_t enqueueUs;
+        uint64_t submitUs;
+        uint32_t rtpTimestamp;
+    };
+    // Unique packet PTS keys are independent of wrapping RTP timestamps.
+    // Retain bounded metadata for older FFmpeg builds without COPY_OPAQUE.
+    static constexpr size_t kMaxInFlightFrames = 32;
+    std::map<int64_t, FrameTiming> m_FrameTimings;
+    int64_t m_NextPacketId = 0;
+    bool m_NeedsRecoveryIdr = true;
 
     static const uint8_t k_H264TestFrame[];
     static const uint8_t k_HEVCMainTestFrame[];
