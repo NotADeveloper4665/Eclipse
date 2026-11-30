@@ -30,7 +30,7 @@ static_assert(PACER_MAX_OUTSTANDING_FRAMES == PACER_MAX_QUEUED_FRAMES + 2,
 // V-sync happens.
 #define TIMER_SLACK_MS 3
 
-Pacer::Pacer(IFFmpegRenderer* renderer, PVIDEO_STATS videoStats) :
+Pacer::Pacer(IFFmpegRenderer* renderer, PVIDEO_STATS videoStats, std::mutex& videoStatsLock) :
     m_RenderThread(nullptr),
     m_VsyncThread(nullptr),
     m_LatencyThread(nullptr),
@@ -42,7 +42,8 @@ Pacer::Pacer(IFFmpegRenderer* renderer, PVIDEO_STATS videoStats) :
     m_DisplayFps(0),
     m_MinimumLatencyMs(0),
     m_LatencyFrameAllowance(0),
-    m_VideoStats(videoStats)
+    m_VideoStats(videoStats),
+    m_VideoStatsLock(videoStatsLock)
 {
 
 }
@@ -236,7 +237,7 @@ int Pacer::latencyThread(void* context)
         while (me->m_LatencyQueue.size() > dropTarget) {
             AVFrame* dropped = me->m_LatencyQueue.dequeue();
             me->m_LatencyQueueLock.unlock();
-            me->m_VideoStats->pacerDroppedFrames++;
+            { std::lock_guard<std::mutex> lock(me->m_VideoStatsLock); me->m_VideoStats->pacerDroppedFrames++; }
             av_frame_free(&dropped);
             me->m_LatencyQueueLock.lock();
         }
@@ -329,7 +330,7 @@ void Pacer::handleVsync(int timeUntilNextVsyncMillis)
 
         // Drop the lock while we call av_frame_free()
         m_FrameQueueLock.unlock();
-        m_VideoStats->pacerDroppedFrames++;
+        { std::lock_guard<std::mutex> lock(m_VideoStatsLock); m_VideoStats->pacerDroppedFrames++; }
         av_frame_free(&frame);
         m_FrameQueueLock.lock();
     }
@@ -441,7 +442,7 @@ void Pacer::renderFrame(AVFrame* frame)
     // Drop completed decoded frames, never compressed reference frames.
     if (m_Wan && m_DiscardStale && LiGetMicroseconds() - static_cast<uint64_t>(frame->pkt_dts) > 16000) {
         if (++m_StaleConsecutive < 4) {
-            m_VideoStats->pacerDroppedFrames++;
+            { std::lock_guard<std::mutex> lock(m_VideoStatsLock); m_VideoStats->pacerDroppedFrames++; }
             av_frame_free(&frame);
             return;
         }
@@ -451,14 +452,27 @@ void Pacer::renderFrame(AVFrame* frame)
     } else m_StaleConsecutive = 0;
     // Count time spent in Pacer's queues
     uint64_t beforeRender = LiGetMicroseconds();
-    m_VideoStats->totalPacerTimeUs += (beforeRender - (uint64_t)frame->pkt_dts);
+    const bool validPacer = frame->pkt_dts >= 0 && uint64_t(frame->pkt_dts) <= beforeRender;
+    const uint64_t pacerUs = validPacer ? beforeRender - uint64_t(frame->pkt_dts) : 0;
 
     // Render it
     m_VsyncRenderer->renderFrame(frame);
     uint64_t afterRender = LiGetMicroseconds();
 
-    m_VideoStats->totalRenderTimeUs += (afterRender - beforeRender);
-    m_VideoStats->renderedFrames++;
+    const bool validRender = afterRender >= beforeRender;
+    const uint64_t renderUs = validRender ? afterRender - beforeRender : 0;
+    {
+        std::lock_guard<std::mutex> lock(m_VideoStatsLock);
+        if (validPacer) {
+            m_VideoStats->totalPacerTimeUs += pacerUs;
+            m_VideoStats->pacerValidSamples++;
+        } else m_VideoStats->pacerInvalidOrMissingSamples++;
+        if (validRender) {
+            m_VideoStats->totalRenderTimeUs += renderUs;
+            m_VideoStats->renderValidSamples++;
+        } else m_VideoStats->renderInvalidOrMissingSamples++;
+        m_VideoStats->renderedFrames++;
+    }
 
     // Wait until after next frame to free this one to ensure the GPU
     // doesn't stall or read garbage if the backing buffer gets returned
@@ -502,7 +516,7 @@ void Pacer::renderFrame(AVFrame* frame)
 
         // Drop the lock while we call av_frame_free()
         m_FrameQueueLock.unlock();
-        m_VideoStats->pacerDroppedFrames++;
+        { std::lock_guard<std::mutex> lock(m_VideoStatsLock); m_VideoStats->pacerDroppedFrames++; }
         av_frame_free(&frame);
         m_FrameQueueLock.lock();
     }

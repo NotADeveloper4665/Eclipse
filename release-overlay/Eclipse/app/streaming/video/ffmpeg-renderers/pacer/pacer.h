@@ -5,6 +5,7 @@
 
 #include <QQueue>
 #include <QMutex>
+#include <mutex>
 #include <QWaitCondition>
 
 // The maximum number of frames pacer will ever hold is:
@@ -32,7 +33,7 @@ public:
 class Pacer
 {
 public:
-    Pacer(IFFmpegRenderer* renderer, PVIDEO_STATS videoStats);
+    Pacer(IFFmpegRenderer* renderer, PVIDEO_STATS videoStats, std::mutex& videoStatsLock);
 
     ~Pacer();
 
@@ -87,5 +88,6 @@ private:
     int m_MinimumLatencyMs;
     int m_LatencyFrameAllowance;
     PVIDEO_STATS m_VideoStats;
+    std::mutex& m_VideoStatsLock;
     int m_RendererAttributes;
 };

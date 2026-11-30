@@ -25,6 +25,13 @@ typedef struct _VIDEO_STATS {
     uint64_t decodeValidSamples;
     uint64_t decodeQueueValidSamples;
     uint64_t decodeInvalidOrMissingSamples;
+    uint64_t decodeQueueInvalidOrMissingSamples;
+    uint64_t reassemblyValidSamples;
+    uint64_t reassemblyInvalidOrMissingSamples;
+    uint64_t pacerValidSamples;
+    uint64_t pacerInvalidOrMissingSamples;
+    uint64_t renderValidSamples;
+    uint64_t renderInvalidOrMissingSamples;
     uint64_t totalPacerTimeUs;                 // high-res (1us)
     uint64_t totalRenderTimeUs;                // high-res (1us)
     uint32_t lastRtt;                          // low-res from enet (1ms)

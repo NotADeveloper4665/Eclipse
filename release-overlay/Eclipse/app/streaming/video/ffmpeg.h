@@ -3,6 +3,7 @@
 #include <functional>
 #include <QQueue>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include "../bandwidth.h"
@@ -116,6 +117,7 @@ private:
     int m_ConsecutiveFailedDecodes;
     Pacer* m_Pacer;
     BandwidthTracker m_BwTracker;
+    std::mutex m_VideoStatsLock;
     VIDEO_STATS m_ActiveWndVideoStats;
     VIDEO_STATS m_LastWndVideoStats;
     VIDEO_STATS m_GlobalVideoStats;

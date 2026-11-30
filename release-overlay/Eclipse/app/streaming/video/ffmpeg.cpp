@@ -520,7 +520,7 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
 
     // Don't bother initializing Pacer if we're not actually going to render
     if (testMode != TestMode::TestFrameOnly) {
-        m_Pacer = new Pacer(m_FrontendRenderer, &m_ActiveWndVideoStats);
+        m_Pacer = new Pacer(m_FrontendRenderer, &m_ActiveWndVideoStats, m_VideoStatsLock);
         if (!m_Pacer->initialize(params->window, params->frameRate,
                                  params->enableFramePacing || (params->enableVsync && (m_FrontendRenderer->getRendererAttributes() & RENDERER_ATTRIBUTE_FORCE_PACING)),
                                  params->minimumLatency)) {
@@ -796,6 +796,13 @@ void FFmpegVideoDecoder::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
     dst.decodeValidSamples += src.decodeValidSamples;
     dst.decodeQueueValidSamples += src.decodeQueueValidSamples;
     dst.decodeInvalidOrMissingSamples += src.decodeInvalidOrMissingSamples;
+    dst.decodeQueueInvalidOrMissingSamples += src.decodeQueueInvalidOrMissingSamples;
+    dst.reassemblyValidSamples += src.reassemblyValidSamples;
+    dst.reassemblyInvalidOrMissingSamples += src.reassemblyInvalidOrMissingSamples;
+    dst.pacerValidSamples += src.pacerValidSamples;
+    dst.pacerInvalidOrMissingSamples += src.pacerInvalidOrMissingSamples;
+    dst.renderValidSamples += src.renderValidSamples;
+    dst.renderInvalidOrMissingSamples += src.renderInvalidOrMissingSamples;
     dst.totalPacerTimeUs += src.totalPacerTimeUs;
     dst.totalRenderTimeUs += src.totalRenderTimeUs;
 
@@ -1018,14 +1025,20 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
                        "Frames dropped due to network jitter: %.2f%%\n"
                        "Average network latency: %s\n"
                        "Average decoding time: %.2f ms\n"
+                       "Average decode-unit queue time: %.2f ms\n"
+                       "Average network reassembly time: %.2f ms\n"
+                       "Missing decode samples: %llu\n"
                        "Average frame queue delay: %.2f ms\n"
                        "Average rendering time (including monitor V-sync latency): %.2f ms\n",
                        (float)stats.networkDroppedFrames / stats.totalFrames * 100,
                        (float)stats.pacerDroppedFrames / stats.decodedFrames * 100,
                        rttString,
                        stats.decodeValidSamples ? (double)stats.totalDecodeTimeUs / 1000.0 / stats.decodeValidSamples : 0.0,
-                       (double)(stats.totalPacerTimeUs / 1000.0) / stats.renderedFrames,
-                       (double)(stats.totalRenderTimeUs / 1000.0) / stats.renderedFrames);
+                       stats.decodeQueueValidSamples ? (double)stats.totalDecodeQueueTimeUs / 1000.0 / stats.decodeQueueValidSamples : 0.0,
+                       stats.reassemblyValidSamples ? (double)stats.totalReassemblyTimeUs / 1000.0 / stats.reassemblyValidSamples : 0.0,
+                       (unsigned long long)stats.decodeInvalidOrMissingSamples,
+                       stats.pacerValidSamples ? (double)stats.totalPacerTimeUs / 1000.0 / stats.pacerValidSamples : 0.0,
+                       stats.renderValidSamples ? (double)stats.totalRenderTimeUs / 1000.0 / stats.renderValidSamples : 0.0);
         if (ret < 0 || ret >= length - offset) {
             SDL_assert(false);
             return;
@@ -1070,7 +1083,7 @@ void FFmpegVideoDecoder::stringifyVideoStatsCompact(VIDEO_STATS& stats, char* ou
     const int width = m_VideoDecoderCtx ? m_VideoDecoderCtx->width : m_OriginalVideoWidth;
     const int height = m_VideoDecoderCtx ? m_VideoDecoderCtx->height : m_OriginalVideoHeight;
     const double decodeMs = stats.decodeValidSamples ? (double)stats.totalDecodeTimeUs / 1000.0 / stats.decodeValidSamples : 0.0;
-    const double renderMs = stats.renderedFrames ? (double)stats.totalRenderTimeUs / 1000.0 / stats.renderedFrames : 0.0;
+    const double renderMs = stats.renderValidSamples ? (double)stats.totalRenderTimeUs / 1000.0 / stats.renderValidSamples : 0.0;
     const double hostMs = stats.framesWithHostProcessingLatency ? (double)stats.totalHostProcessingLatency / 10.0 / stats.framesWithHostProcessingLatency : 0.0;
     const double lossPct = stats.totalFrames ? (double)stats.networkDroppedFrames * 100.0 / stats.totalFrames : 0.0;
     const double jitterPct = stats.decodedFrames ? (double)stats.pacerDroppedFrames * 100.0 / stats.decodedFrames : 0.0;
@@ -2112,28 +2125,33 @@ void FFmpegVideoDecoder::decoderThreadProc()
             }
 #endif
             const auto timing = m_FrameTimings.find(packetId);
+            bool validDecode = false, validQueue = false;
+            uint64_t decodeUs = 0, queueUs = 0;
             if (timing != m_FrameTimings.end()) {
                 const auto metadata = timing->second;
                 m_FrameTimings.erase(timing);
                 const uint64_t nowUs = LiGetMicroseconds();
-                if (nowUs >= metadata.submitUs && metadata.submitUs >= metadata.enqueueUs) {
-                    m_ActiveWndVideoStats.totalDecodeTimeUs += nowUs - metadata.submitUs;
-                    m_ActiveWndVideoStats.decodeValidSamples++;
-                    m_ActiveWndVideoStats.totalDecodeQueueTimeUs += metadata.submitUs - metadata.enqueueUs;
-                    m_ActiveWndVideoStats.decodeQueueValidSamples++;
-                }
-                else {
-                    m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
-                }
+                validDecode = nowUs >= metadata.submitUs;
+                validQueue = metadata.submitUs >= metadata.enqueueUs;
+                if (validDecode) decodeUs = nowUs - metadata.submitUs;
+                if (validQueue) queueUs = metadata.submitUs - metadata.enqueueUs;
                 frame->pts = metadata.rtpTimestamp;
-            }
-            else {
-                m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
+            } else {
                 frame->pts = AV_NOPTS_VALUE;
             }
-
             m_HasOutputFrame = true;
-            m_ActiveWndVideoStats.decodedFrames++;
+            {
+                std::lock_guard<std::mutex> lock(m_VideoStatsLock);
+                if (validDecode) {
+                    m_ActiveWndVideoStats.totalDecodeTimeUs += decodeUs;
+                    m_ActiveWndVideoStats.decodeValidSamples++;
+                } else m_ActiveWndVideoStats.decodeInvalidOrMissingSamples++;
+                if (validQueue) {
+                    m_ActiveWndVideoStats.totalDecodeQueueTimeUs += queueUs;
+                    m_ActiveWndVideoStats.decodeQueueValidSamples++;
+                } else m_ActiveWndVideoStats.decodeQueueInvalidOrMissingSamples++;
+                m_ActiveWndVideoStats.decodedFrames++;
+            }
 
             // Queue the frame for rendering (or render now if pacer is disabled)
             m_Pacer->submitFrame(frame);
@@ -2247,57 +2265,51 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         Session::get()->recordVideoDecodeUnit(du);
     }
 
-    if (!m_LastFrameNumber) {
-        m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
+    const uint64_t statsNow = LiGetMicroseconds();
+    VIDEO_STATS completedWindow = {};
+    bool rotate = false;
+    {
+        std::lock_guard<std::mutex> lock(m_VideoStatsLock);
+        if (!m_ActiveWndVideoStats.measurementStartUs)
+            m_ActiveWndVideoStats.measurementStartUs = statsNow;
+        if (statsNow - m_ActiveWndVideoStats.measurementStartUs >= 1000000) {
+            completedWindow = m_ActiveWndVideoStats;
+            SDL_zero(m_ActiveWndVideoStats);
+            m_ActiveWndVideoStats.measurementStartUs = statsNow;
+            rotate = true;
+        }
+        if (m_LastFrameNumber) {
+            const uint32_t gap = uint32_t(du->frameNumber) - uint32_t(m_LastFrameNumber) - 1;
+            if (gap < 0x80000000u) {
+                m_ActiveWndVideoStats.networkDroppedFrames += gap;
+                m_ActiveWndVideoStats.totalFrames += gap;
+            }
+        }
         m_LastFrameNumber = du->frameNumber;
+        if (du->frameHostProcessingLatency != 0) {
+            if (!m_ActiveWndVideoStats.minHostProcessingLatency ||
+                du->frameHostProcessingLatency < m_ActiveWndVideoStats.minHostProcessingLatency)
+                m_ActiveWndVideoStats.minHostProcessingLatency = du->frameHostProcessingLatency;
+            m_ActiveWndVideoStats.framesWithHostProcessingLatency++;
+        }
+        m_ActiveWndVideoStats.maxHostProcessingLatency = qMax(m_ActiveWndVideoStats.maxHostProcessingLatency, du->frameHostProcessingLatency);
+        m_ActiveWndVideoStats.totalHostProcessingLatency += du->frameHostProcessingLatency;
+        m_ActiveWndVideoStats.receivedFrames++;
+        m_ActiveWndVideoStats.totalFrames++;
     }
-    else {
-        // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        m_ActiveWndVideoStats.networkDroppedFrames += du->frameNumber - (m_LastFrameNumber + 1);
-        m_ActiveWndVideoStats.totalFrames += du->frameNumber - (m_LastFrameNumber + 1);
-        m_LastFrameNumber = du->frameNumber;
-    }
-
     m_BwTracker.AddBytes(du->fullLength);
-
-    // Flip stats windows roughly every second
-    if (LiGetMicroseconds() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
-        // Update overlay stats if it's enabled
-        {
-            VIDEO_STATS lastTwoWndStats = {};
-            addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
-            addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
-
-            char compactStatistics[384] = {};
-            char detailedStatistics[2048] = {};
-            stringifyVideoStatsCompact(lastTwoWndStats, compactStatistics, sizeof(compactStatistics));
-            stringifyVideoStats(lastTwoWndStats, detailedStatistics, sizeof(detailedStatistics));
-            Session::get()->getOverlayManager().updateStatistics(compactStatistics, detailedStatistics);
-        }
-
-        // Accumulate these values into the global stats
-        addVideoStats(m_ActiveWndVideoStats, m_GlobalVideoStats);
-
-        // Move this window into the last window slot and clear it for next window
-        SDL_memcpy(&m_LastWndVideoStats, &m_ActiveWndVideoStats, sizeof(m_ActiveWndVideoStats));
-        SDL_zero(m_ActiveWndVideoStats);
-        m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
+    if (rotate) {
+        VIDEO_STATS lastTwoWndStats = {};
+        if (m_LastWndVideoStats.measurementStartUs) addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
+        addVideoStats(completedWindow, lastTwoWndStats);
+        char compactStatistics[384] = {};
+        char detailedStatistics[2048] = {};
+        stringifyVideoStatsCompact(lastTwoWndStats, compactStatistics, sizeof(compactStatistics));
+        stringifyVideoStats(lastTwoWndStats, detailedStatistics, sizeof(detailedStatistics));
+        Session::get()->getOverlayManager().updateStatistics(compactStatistics, detailedStatistics);
+        addVideoStats(completedWindow, m_GlobalVideoStats);
+        m_LastWndVideoStats = completedWindow;
     }
-
-    if (du->frameHostProcessingLatency != 0) {
-        if (m_ActiveWndVideoStats.minHostProcessingLatency != 0) {
-            m_ActiveWndVideoStats.minHostProcessingLatency = qMin(m_ActiveWndVideoStats.minHostProcessingLatency, du->frameHostProcessingLatency);
-        }
-        else {
-            m_ActiveWndVideoStats.minHostProcessingLatency = du->frameHostProcessingLatency;
-        }
-        m_ActiveWndVideoStats.framesWithHostProcessingLatency += 1;
-    }
-    m_ActiveWndVideoStats.maxHostProcessingLatency = qMax(m_ActiveWndVideoStats.maxHostProcessingLatency, du->frameHostProcessingLatency);
-    m_ActiveWndVideoStats.totalHostProcessingLatency += du->frameHostProcessingLatency;
-
-    m_ActiveWndVideoStats.receivedFrames++;
-    m_ActiveWndVideoStats.totalFrames++;
 
     int requiredBufferSize = du->fullLength;
     if (du->frameType == FRAME_TYPE_IDR) {
@@ -2328,8 +2340,14 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         m_Pkt->flags = 0;
     }
 
-    if (du->enqueueTimeUs >= du->receiveTimeUs) {
-        m_ActiveWndVideoStats.totalReassemblyTimeUs += du->enqueueTimeUs - du->receiveTimeUs;
+    const bool validReassembly = du->enqueueTimeUs >= du->receiveTimeUs;
+    const uint64_t reassemblyUs = validReassembly ? du->enqueueTimeUs - du->receiveTimeUs : 0;
+    {
+        std::lock_guard<std::mutex> lock(m_VideoStatsLock);
+        if (validReassembly) {
+            m_ActiveWndVideoStats.totalReassemblyTimeUs += reassemblyUs;
+            m_ActiveWndVideoStats.reassemblyValidSamples++;
+        } else m_ActiveWndVideoStats.reassemblyInvalidOrMissingSamples++;
     }
     const int64_t packetId = ++m_NextPacketId;
     m_PendingTiming = FrameTiming {du->enqueueTimeUs, LiGetMicroseconds(), du->rtpTimestamp};
