@@ -17,6 +17,10 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror release-overlay/Eclipse/tests/wanfeedback_smoke.cpp -o wanfeedback-smoke
           ./wanfeedback-smoke
+      - name: Decoder frame identity and timing regression checks
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-omit-frame-pointer release-overlay/Eclipse/tests/decodertracking_smoke.cpp -o decodertracking-smoke
+          ./decodertracking-smoke
       - name: Install development and test dependencies
         run: |
           sudo apt-get update

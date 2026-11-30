@@ -2124,17 +2124,13 @@ void FFmpegVideoDecoder::decoderThreadProc()
                 SDL_memcpy(&packetId, frame->opaque_ref->data, sizeof(packetId));
             }
 #endif
-            const auto timing = m_FrameTimings.find(packetId);
+            FrameTiming metadata {};
             bool validDecode = false, validQueue = false;
             uint64_t decodeUs = 0, queueUs = 0;
-            if (timing != m_FrameTimings.end()) {
-                const auto metadata = timing->second;
-                m_FrameTimings.erase(timing);
+            if (m_FrameTimings.take(packetId, metadata)) {
                 const uint64_t nowUs = LiGetMicroseconds();
-                validDecode = nowUs >= metadata.submitUs;
-                validQueue = metadata.submitUs >= metadata.enqueueUs;
-                if (validDecode) decodeUs = nowUs - metadata.submitUs;
-                if (validQueue) queueUs = metadata.submitUs - metadata.enqueueUs;
+                validDecode = eclipse::latencyDelta(metadata.submitUs, nowUs, decodeUs);
+                validQueue = eclipse::latencyDelta(metadata.enqueueUs, metadata.submitUs, queueUs);
                 frame->pts = metadata.rtpTimestamp;
             } else {
                 frame->pts = AV_NOPTS_VALUE;
@@ -2225,10 +2221,7 @@ int FFmpegVideoDecoder::retryPendingPacket()
     const int err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
     if (err == AVERROR(EAGAIN)) return err;
     if (err == 0) {
-        if (m_FrameTimings.size() >= kMaxInFlightFrames) {
-            m_FrameTimings.erase(m_FrameTimings.begin());
-        }
-        m_FrameTimings.emplace(m_Pkt->pts, m_PendingTiming);
+        m_FrameTimings.insert(m_Pkt->pts, m_PendingTiming);
         m_HasSubmittedPacket = true;
         m_HasPendingPacket = false;
         av_packet_unref(m_Pkt);

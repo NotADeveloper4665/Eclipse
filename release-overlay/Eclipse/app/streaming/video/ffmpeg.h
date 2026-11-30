@@ -2,7 +2,7 @@
 
 #include <functional>
 #include <QQueue>
-#include <map>
+#include "decodertracking.h"
 #include <mutex>
 #include <set>
 
@@ -146,7 +146,7 @@ private:
     // Unique packet PTS keys are independent of wrapping RTP timestamps.
     // Retain bounded metadata for older FFmpeg builds without COPY_OPAQUE.
     static constexpr size_t kMaxInFlightFrames = 32;
-    std::map<int64_t, FrameTiming> m_FrameTimings;
+    eclipse::FrameTracker<FrameTiming, kMaxInFlightFrames> m_FrameTimings;
     int64_t m_NextPacketId = 0;
     bool m_NeedsRecoveryIdr = true;
     bool m_HasPendingPacket = false;
