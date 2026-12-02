@@ -62,9 +62,9 @@ def main():
     repo = os.environ['GITHUB_REPOSITORY']
     prefix = f'repos/{repo}'
     sha = api(f'{prefix}/branches/main')['commit']['sha']
-    # The Actions list endpoint does not return runs for a head_sha query.
-    # select_runs() filters the returned main-branch runs by exact SHA.
-    runs = api(f'{prefix}/actions/runs?branch=main&event=push&per_page=100')['workflow_runs']
+    # The combined server-side filters can omit recent runs. select_runs()
+    # checks the exact commit, branch, event and workflow names instead.
+    runs = api(f'{prefix}/actions/runs?per_page=100')['workflow_runs']
     selected = select_runs(runs, sha)
     if selected is None:
         print(f'Waiting for successful RPM, Flatpak and source checks on {sha}; release retained.')
