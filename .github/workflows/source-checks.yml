@@ -28,6 +28,12 @@ jobs:
             qml-module-qtquick2 qml-module-qtquick-controls2 qml-module-qtquick-layouts qml-module-qtquick-window2 qml-module-qtgraphicaleffects \
             libssl-dev libsdl2-dev libsdl2-ttf-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libva-dev libvdpau-dev libopus-dev \
             libpulse-dev libasound2-dev libdrm-dev libegl1-mesa-dev libwayland-dev libplacebo-dev libvulkan-dev mesa-vulkan-drivers ffmpeg
+      - name: Decoder packet ownership and FFmpeg EAGAIN regression check
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            release-overlay/Eclipse/tests/decoder_eagain_smoke.cpp -o decoder-eagain-smoke \
+            $(pkg-config --cflags --libs libavcodec libavutil)
+          ./decoder-eagain-smoke
       - name: Assemble complete source and parse QML
         run: |
           unzip -q Eclipse-source.zip -d source

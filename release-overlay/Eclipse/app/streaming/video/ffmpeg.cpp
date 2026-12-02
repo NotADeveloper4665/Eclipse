@@ -2333,7 +2333,8 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         m_Pkt->flags = 0;
     }
 
-    const bool validReassembly = du->enqueueTimeUs >= du->receiveTimeUs;
+    const bool validReassembly = du->receiveTimeUs != 0 &&
+                                 du->enqueueTimeUs >= du->receiveTimeUs;
     const uint64_t reassemblyUs = validReassembly ? du->enqueueTimeUs - du->receiveTimeUs : 0;
     {
         std::lock_guard<std::mutex> lock(m_VideoStatsLock);

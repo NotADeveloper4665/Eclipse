@@ -452,7 +452,7 @@ void Pacer::renderFrame(AVFrame* frame)
     } else m_StaleConsecutive = 0;
     // Count time spent in Pacer's queues
     uint64_t beforeRender = LiGetMicroseconds();
-    const bool validPacer = frame->pkt_dts >= 0 && uint64_t(frame->pkt_dts) <= beforeRender;
+    const bool validPacer = frame->pkt_dts > 0 && uint64_t(frame->pkt_dts) <= beforeRender;
     const uint64_t pacerUs = validPacer ? beforeRender - uint64_t(frame->pkt_dts) : 0;
 
     // Render it
