@@ -2218,12 +2218,13 @@ void FFmpegVideoDecoder::recoverDecoder()
 
 int FFmpegVideoDecoder::retryPendingPacket()
 {
+    const uint64_t submitAttemptUs = LiGetMicroseconds();
     const int err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
     if (err == AVERROR(EAGAIN)) return err;
     if (err == 0) {
-        // EAGAIN leaves this packet outside the codec. Its wait belongs to
-        // the decode queue, not the decoder execution time.
-        m_PendingTiming.submitUs = LiGetMicroseconds();
+        // Include work done inside the successful send call, while excluding
+        // previous EAGAIN retries that left the packet outside the codec.
+        m_PendingTiming.submitUs = submitAttemptUs;
         m_FrameTimings.insert(m_Pkt->pts, m_PendingTiming);
         m_HasSubmittedPacket = true;
         m_HasPendingPacket = false;
