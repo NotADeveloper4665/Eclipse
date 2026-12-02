@@ -3,6 +3,7 @@ name: Build Fedora RPM
 on:
   push:
     branches: [main]
+  workflow_dispatch:
   release:
     types: [published]
 
