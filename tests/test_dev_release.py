@@ -16,6 +16,8 @@ class DevReleaseTests(unittest.TestCase):
     def test_requires_all_three_matching_successful_builds(self):
         runs = self.runs()
         self.assertIsNotNone(publisher.select_runs(runs, 'current'))
+        runs[0]['event'] = 'workflow_dispatch'
+        self.assertIsNotNone(publisher.select_runs(runs, 'current'))
         self.assertIsNone(publisher.select_runs(runs[:2], 'current'))
         self.assertIsNone(publisher.select_runs(runs, 'newer'))
         runs[1]['head_sha'] = 'older'

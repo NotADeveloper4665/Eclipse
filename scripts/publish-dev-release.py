@@ -28,7 +28,7 @@ def select_runs(runs, sha):
     for run in runs:
         name = run['name']
         if (name not in WORKFLOWS or run['head_sha'] != sha or
-                run['head_branch'] != 'main' or run['event'] != 'push'):
+                run['head_branch'] != 'main' or run['event'] not in ('push', 'workflow_dispatch')):
             continue
         previous = selected.get(name)
         if previous is None or (run['id'], run.get('run_attempt', 1)) > (previous['id'], previous.get('run_attempt', 1)):
