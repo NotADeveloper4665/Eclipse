@@ -2221,6 +2221,9 @@ int FFmpegVideoDecoder::retryPendingPacket()
     const int err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
     if (err == AVERROR(EAGAIN)) return err;
     if (err == 0) {
+        // EAGAIN leaves this packet outside the codec. Its wait belongs to
+        // the decode queue, not the decoder execution time.
+        m_PendingTiming.submitUs = LiGetMicroseconds();
         m_FrameTimings.insert(m_Pkt->pts, m_PendingTiming);
         m_HasSubmittedPacket = true;
         m_HasPendingPacket = false;
@@ -2344,7 +2347,7 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         } else m_ActiveWndVideoStats.reassemblyInvalidOrMissingSamples++;
     }
     const int64_t packetId = ++m_NextPacketId;
-    m_PendingTiming = FrameTiming {du->enqueueTimeUs, LiGetMicroseconds(), du->rtpTimestamp};
+    m_PendingTiming = FrameTiming {du->enqueueTimeUs, 0, du->rtpTimestamp};
     m_Pkt->pts = packetId;
     m_Pkt->dts = AV_NOPTS_VALUE;
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
